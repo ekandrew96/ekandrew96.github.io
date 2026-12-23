@@ -269,9 +269,12 @@ function spin(flame, dt) {
 }
 </script>
 
-<script id="worker">
+<script id="engine">
+// The renderer. post() receives the pictures; the returned function takes messages.
+function createEngine(post) {
 let job = null;
-onmessage = ({ data }) => {
+return ({ data }) => {
+  if (data.type === 'stop') { job = null; return; }
   if (data.type === 'look') { if (job) { job.look = data.look; job.dirty = true; if (job.done) emit(job); } return; }
   const j = job = { ...data, done: false, dirty: false, samples: 0, frames: 0, slice: 0, last: 0 };
   const { size, ss, motion } = j;
@@ -294,7 +297,7 @@ function emit(j) {
   else { buf = new Float32Array(j.W * j.W * 4); logDensity(j.hist, j.W, j.W, j.look, j.ss, buf, 1); }
   const shown = j.twoBuffer && !j.done && j.frames ? buf.map(v => v * j.steps / j.frames) : buf;
   const img = develop(shown, j.size, j.ss, j.look);
-  postMessage({ img, size: j.size, quality: j.samples / (j.size * j.size), done: j.done }, [img.buffer]);
+  post({ img, size: j.size, quality: j.samples / (j.size * j.size), done: j.done }, [img.buffer]);
   j.last = performance.now(); j.dirty = false;
 }
 function run(j) {
@@ -320,6 +323,7 @@ function run(j) {
     if (j.done || performance.now() - j.last > Math.max(300, j.samples / 1e4)) emit(j);
   }
   if (!j.done) setTimeout(run, 0, j);
+}
 }
 </script>
 
@@ -386,26 +390,48 @@ const motion = { blur: 0, steps: 8, direction: 0, twoBuffer: false };
 let stored = null, mix = 0, morphA = null;
 
 /* ---------- rendering ---------- */
-const workerUrl = URL.createObjectURL(new Blob([$('core').textContent, $('worker').textContent], { type: 'text/javascript' }));
-let worker, timer;
+const workerUrl = URL.createObjectURL(new Blob([$('core').textContent, $('engine').textContent, 'onmessage = createEngine((m, t) => postMessage(m, t));'], { type: 'text/javascript' }));
+let worker, send, timer, latest, noWorker = false;
+function draw(data) {
+  const cv = $('view');
+  if (cv.width !== data.size) cv.width = cv.height = data.size;
+  cv.getContext('2d').putImageData(new ImageData(data.img, data.size, data.size), 0, 0);
+  $('status').textContent = `${data.done ? 'Done' : 'Rendering'}: ${data.quality.toFixed(1)} samples per pixel`;
+}
+const fail = e => $('status').textContent = `Render failed: ${e.message || 'unknown error'} (try a smaller size or less supersampling)`;
+
+// Some previews and hosts block workers; then render on the page itself, which is less responsive.
+function launch() {
+  worker?.terminate();
+  worker = null;
+  send?.({ data: { type: 'stop' } });
+  if (!noWorker) {
+    try {
+      worker = new Worker(workerUrl);
+      let alive = false;
+      worker.onmessage = ({ data }) => { alive = true; draw(data); };
+      worker.onerror = e => { if (alive) return fail(e); noWorker = true; launch(); };
+      worker.postMessage(latest);
+      return;
+    } catch { noWorker = true; }
+  }
+  send = createEngine(draw);
+  try { send({ data: latest }); } catch (e) { fail(e); }
+}
 function start() {
   clearTimeout(timer);
   $('status').textContent = 'Rendering…';
   timer = setTimeout(() => {
-    worker?.terminate();
-    worker = new Worker(workerUrl);
-    worker.onmessage = ({ data }) => {
-      const cv = $('view');
-      if (cv.width !== data.size) cv.width = cv.height = data.size;
-      cv.getContext('2d').putImageData(new ImageData(data.img, data.size, data.size), 0, 0);
-      $('status').textContent = `${data.done ? 'Done' : 'Rendering'}: ${data.quality.toFixed(1)} samples per pixel`;
-    };
-    worker.onerror = e => $('status').textContent = 'Render failed: ' + e.message + ' (try a smaller size or less supersampling)';
-    worker.postMessage({ type: 'render', flame, look, ...render, motion, cam: flame.camera, palette: palette(flame.palette) });
+    latest = { type: 'render', flame: clone(flame), look, ...render, motion, cam: flame.camera, palette: palette(flame.palette) };
+    launch();
   }, 120);
 }
 // two-buffer blur bakes the display settings into each time step, so it has to render again
-const relook = () => motion.blur && motion.twoBuffer ? start() : worker?.postMessage({ type: 'look', look });
+const relook = () => {
+  if (motion.blur && motion.twoBuffer) return start();
+  const msg = { data: { type: 'look', look } };
+  if (worker) worker.postMessage(msg.data); else send?.(msg);
+};
 
 /* ---------- controls ---------- */
 function num(label, obj, key, { min, max, step = .01, slider = false, on = start } = {}) {
