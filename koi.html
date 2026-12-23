@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Koi Pond 鯉池</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #e9e4d6; }
+  canvas { display: block; width: 100%; height: 100%; touch-action: none; cursor: pointer;
+           user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  p { position: fixed; bottom: max(10px, env(safe-area-inset-bottom)); width: 100%; margin: 0;
+      text-align: center; pointer-events: none; color: #26363a; font: italic 15px Georgia, serif; }
+</style>
+</head>
+<body>
+<canvas id="pond" tabindex="0" aria-label="Koi pond. Tap or press Space for a ripple. Press and hold, or press F, to feed the fish."></canvas>
+<p>tap for a ripple · hold to feed</p>
+<script>
+'use strict';
+const cv = document.getElementById('pond'), ctx = cv.getContext('2d');
+const TAU = Math.PI * 2, HOLD_MS = 450, MAX_KOI = 12;
+const rand = (a = 1, b) => b === undefined ? Math.random() * a : a + Math.random() * (b - a);
+const pick = list => list[Math.floor(rand(list.length))];
+
+const WHITE = '#f7f3ea', RED = '#c23a22', ORANGE = '#e8761f', INK = '#1d1c1e';
+// body colour, then patch colours painted over it
+const VARIETIES = [
+  [WHITE, [RED, RED, RED]],              // kohaku
+  [WHITE, [RED, ORANGE, RED, ORANGE]],   // red and orange spots
+  [WHITE, [RED, RED, INK, INK, INK]],    // sanke
+  [INK,   [RED, WHITE, RED, WHITE]],     // showa
+  [INK,   []],                           // all black
+  [ORANGE, []],                          // all orange
+  [WHITE, [ORANGE, ORANGE, ORANGE]],
+  [WHITE, ['tancho']],                   // single red crown
+];
+
+let W, H, paper, koi = [], food = [], ripples = [], floaters = [], drops = 0;
+
+// koi owed after n food drops: one to start, one more per five
+const koiFor = n => Math.min(MAX_KOI, 1 + Math.floor(n / 5));
+console.assert(koiFor(0) === 1 && koiFor(4) === 1 && koiFor(5) === 2 && koiFor(10) === 3 && koiFor(999) === MAX_KOI, 'koiFor');
+
+/* ---------- brush helpers ---------- */
+function blobPoints(r, rough = .25, n = 14) {
+  return Array.from({ length: n }, (_, i) => {
+    const a = i / n * TAU, d = r * (1 + rand(-rough, rough));
+    return [Math.cos(a) * d, Math.sin(a) * d];
+  });
+}
+function smooth(g, p) {
+  const n = p.length, mid = i => [(p[i][0] + p[(i + 1) % n][0]) / 2, (p[i][1] + p[(i + 1) % n][1]) / 2];
+  g.beginPath();
+  g.moveTo(...mid(n - 1));
+  p.forEach((q, i) => g.quadraticCurveTo(...q, ...mid(i)));
+  g.closePath();
+}
+// pressure-varying stroke: thin, swelling, thin
+function brush(g, pts, width, color = INK, alpha = .7) {
+  g.strokeStyle = color; g.lineCap = 'round'; g.globalAlpha = alpha;
+  const mid = i => [(pts[i - 1][0] + pts[i][0]) / 2, (pts[i - 1][1] + pts[i][1]) / 2];
+  for (let i = 1; i < pts.length; i++) {
+    g.lineWidth = .4 + width * Math.sin(Math.PI * i / pts.length);
+    g.beginPath();
+    g.moveTo(...(i === 1 ? pts[0] : mid(i - 1)));
+    g.quadraticCurveTo(...pts[i - 1], ...(i === pts.length - 1 ? pts[i] : mid(i)));
+    g.stroke();
+  }
+  g.globalAlpha = 1;
+}
+
+/* ---------- paper and water, painted once per size ---------- */
+function paintPaper() {
+  paper = document.createElement('canvas');
+  paper.width = cv.width; paper.height = cv.height;
+  const g = paper.getContext('2d');
+  g.scale(cv.width / W, cv.height / H);
+  g.fillStyle = '#e9e4d6'; g.fillRect(0, 0, W, H);
+  const big = Math.max(W, H);
+  for (let i = 0; i < 70; i++) { // layered translucent washes
+    g.save();
+    g.translate(rand(W), rand(H));
+    g.fillStyle = pick(['#5c878d', '#7a9d97', '#3f6674', '#94aca2']);
+    const pts = blobPoints(rand(.06, .24) * big, .35);
+    g.globalAlpha = .06; smooth(g, pts); g.fill();
+    g.globalAlpha = .07; g.lineWidth = 3; g.strokeStyle = g.fillStyle; g.stroke(); // pooled pigment edge
+    g.restore();
+  }
+  for (let i = 0; i < W * H / 90; i++) { // rice-paper grain
+    g.globalAlpha = rand(.03, .12);
+    g.fillStyle = pick(['#fff', '#4d473c']);
+    g.fillRect(rand(W), rand(H), rand(.5, 2), rand(.5, 1.5));
+  }
+  for (let i = 0; i < 14; i++) { // pond stones in ink, hugging the corners
+    const x = (i % 2 ? W : 0) + rand(-30, 30), y = (i % 4 < 2 ? 0 : H) + rand(-30, 30);
+    const pts = blobPoints(rand(25, 75), .3, 9).map(([a, b]) => [a + x, b + y]);
+    g.globalAlpha = .28; g.fillStyle = '#3c4442'; smooth(g, pts); g.fill();
+    g.globalAlpha = .12; smooth(g, pts.map(([a, b]) => [x + (a - x) * 1.25, y + (b - y) * 1.25])); g.fill(); // bleed
+    brush(g, pts.slice(0, 7), rand(3, 8), INK, .5);
+  }
+}
+
+/* ---------- koi ---------- */
+const SEGMENTS = 16;
+function makeKoi(x, y, heading) {
+  const [base, patches] = pick(VARIETIES);
+  const len = Math.max(110, Math.min(W, H) * rand(.23, .31));
+  return {
+    x, y, a: heading, len, base, phase: rand(TAU), speed: rand(30, 45), turn: 0,
+    spine: Array.from({ length: SEGMENTS }, (_, i) =>
+      [x - Math.cos(heading) * i * len / SEGMENTS, y - Math.sin(heading) * i * len / SEGMENTS]),
+    // patches live in body space (t: head to tail, u: left to right) so they bend with the fish
+    patches: patches.map((c, i) => {
+      if (c === 'tancho') return { c: RED, t: .12, u: 0, pts: blobPoints(1, .12), rt: .07, ru: .65 };
+      return { c, t: (i + rand(.2, .9)) / patches.length * .8, u: rand(-.6, .6),
+               pts: blobPoints(1, .45), rt: c === INK ? rand(.04, .09) : rand(.08, .18), ru: rand(.4, 1) };
+    }),
+  };
+}
+function addKoi() {
+  const left = Math.random() < .5;
+  const k = makeKoi(left ? -20 : W + 20, rand(.2, .8) * H, left ? 0 : Math.PI);
+  k.spine.forEach(p => p[0] += left ? -10 : 10);
+  koi.push(k);
+}
+
+const angleDiff = (a, b) => Math.atan2(Math.sin(a - b), Math.cos(a - b));
+function updateKoi(k, dt) {
+  const mx = k.x, my = k.y;
+  let target = null, best = Infinity;
+  for (const f of food) {
+    const d = Math.hypot(f.x - mx, f.y - my);
+    if (d < best) { best = d; target = f; }
+  }
+  const margin = Math.min(W, H) * .12;
+  k.turn = Math.max(-.7, Math.min(.7, k.turn + rand(-2, 2) * dt)); // wander
+  let want = k.a + k.turn, pull = 1;
+  if (target) { want = Math.atan2(target.y - my, target.x - mx); pull = 2.4; }
+  else if (mx < margin || mx > W - margin || my < margin || my > H - margin) {
+    want = Math.atan2(H / 2 - my, W / 2 - mx); pull = 1.2;
+  }
+  for (const o of koi) { // don't stack on each other
+    const d = Math.hypot(o.x - mx, o.y - my);
+    if (o !== k && d < k.len * .5) { want += angleDiff(Math.atan2(my - o.y, mx - o.x), want) * .6; pull = 2; }
+  }
+  k.a += Math.max(-pull * dt, Math.min(pull * dt, angleDiff(want, k.a)));
+  const v = k.speed * (target ? Math.min(2, .5 + best / 80) : 1);
+  k.x += Math.cos(k.a) * v * dt; k.y += Math.sin(k.a) * v * dt;
+  k.phase += dt * (2 + v / 14);
+  if (target && best < k.len * .12) food.splice(food.indexOf(target), 1);
+
+  const step = k.len / SEGMENTS;
+  k.spine[0] = [k.x, k.y];
+  let dir = k.a + Math.PI;
+  for (let i = 1; i < SEGMENTS; i++) {
+    const [px, py] = k.spine[i - 1], [x, y] = k.spine[i];
+    dir += Math.max(-.14, Math.min(.14, angleDiff(Math.atan2(y - py, x - px), dir)));
+    k.spine[i] = [px + Math.cos(dir) * step, py + Math.sin(dir) * step];
+  }
+}
+
+function drawKoi(k) {
+  const w = k.len * .13;
+  // swimming wave added on top of the followed path
+  const S = k.spine.map((p, i) => {
+    const q = k.spine[Math.max(0, i - 1)], r = k.spine[Math.min(SEGMENTS - 1, i + 1)];
+    const n = Math.atan2(q[1] - r[1], q[0] - r[0]) + Math.PI / 2;
+    const s = Math.sin(k.phase - i * .45) * (i / SEGMENTS) ** 1.6 * w * .9;
+    return [p[0] + Math.cos(n) * s, p[1] + Math.sin(n) * s];
+  });
+  // body space -> screen
+  const at = (t, u) => {
+    const f = Math.max(0, Math.min(.999, t)) * (SEGMENTS - 1), i = Math.floor(f), m = f - i;
+    const a = S[i], b = S[i + 1];
+    const n = Math.atan2(a[1] - b[1], a[0] - b[0]) + Math.PI / 2;
+    const half = w * (t < .25 ? .55 + .45 * Math.sin(t / .25 * Math.PI / 2)
+                               : 1 - .85 * ((t - .25) / .75) ** 1.3);
+    return [a[0] + (b[0] - a[0]) * m + Math.cos(n) * u * half,
+            a[1] + (b[1] - a[1]) * m + Math.sin(n) * u * half];
+  };
+  const ts = Array.from({ length: 13 }, (_, i) => i / 12);
+  const L = ts.map(t => at(t, -1)), R = ts.map(t => at(t, 1));
+  const head = [.75, .4, 0, -.4, -.75].map(f => { // rounded snout
+    const d = f * Math.PI / 2;
+    return [S[0][0] + Math.cos(k.a + d) * w * .7 * (1 + .25 * Math.cos(d)) * (f ? .8 : 1),
+            S[0][1] + Math.sin(k.a + d) * w * .7 * (1 + .25 * Math.cos(d)) * (f ? .8 : 1)];
+  });
+  const nose = head[2];
+  const body = [...head, ...L, ...R.slice().reverse()];
+
+  ctx.save(); // soft shadow on the pond floor
+  ctx.translate(w * .8, w * 1.1); ctx.globalAlpha = .13; ctx.fillStyle = '#1b3338';
+  smooth(ctx, body); ctx.fill();
+  ctx.restore();
+
+  const tip = S[SEGMENTS - 1], prev = S[SEGMENTS - 4];
+  const back = Math.atan2(tip[1] - prev[1], tip[0] - prev[0]);
+  const fin = (from, angle, length, spread) => {
+    const p = d => [from[0] + Math.cos(d) * length, from[1] + Math.sin(d) * length];
+    const e1 = p(angle - spread), e2 = p(angle + spread);
+    ctx.fillStyle = k.base; ctx.globalAlpha = .55;
+    ctx.beginPath(); ctx.moveTo(...from);
+    ctx.quadraticCurveTo(...p(angle - spread * 1.5), ...e1);
+    ctx.quadraticCurveTo(from[0] + Math.cos(angle) * length * .6, from[1] + Math.sin(angle) * length * .6, ...e2);
+    ctx.quadraticCurveTo(...p(angle + spread * 1.5), ...from);
+    ctx.fill();
+    for (let j = -2; j <= 2; j++)
+      brush(ctx, [from, p(angle + j * spread * .4), p(angle + j * spread * .45)], 1.4, INK, .22);
+  };
+  const flap = Math.sin(k.phase * .8) * .25;
+  for (const side of [-1, 1]) {
+    fin(at(.27, side * .9), k.a + Math.PI - side * (1.1 + flap), w * 1.6, .35);
+    fin(at(.62, side * .8), k.a + Math.PI - side * .6, w * .8, .3);
+  }
+  fin(tip, back + Math.sin(k.phase - 7) * .3, k.len * .28, .5);
+
+  ctx.fillStyle = k.base; ctx.globalAlpha = .94;
+  smooth(ctx, body); ctx.fill();
+  ctx.save(); smooth(ctx, body); ctx.clip();
+  for (const q of k.patches) {
+    const pts = q.pts.map(([a, b]) => at(q.t + a * q.rt, q.u + b * q.ru));
+    ctx.fillStyle = ctx.strokeStyle = q.c;
+    ctx.globalAlpha = .9; smooth(ctx, pts); ctx.fill();
+    ctx.globalAlpha = .3; ctx.lineWidth = w * .18; ctx.stroke(); // wet bleed
+  }
+  ctx.restore();
+  ctx.globalAlpha = 1;
+
+  brush(ctx, [...head.slice(2), ...L], w * .13, INK, .6);
+  brush(ctx, [...head.slice(0, 3).reverse(), ...R.slice(0, 9)], w * .07, INK, .45);
+  brush(ctx, ts.slice(3, 10).map(t => at(t, 0)), w * .2, k.base === INK ? WHITE : INK, .3); // dorsal
+  for (const side of [-1, 1]) {
+    ctx.fillStyle = INK; ctx.beginPath(); ctx.arc(...at(.08, side * .72), w * .12, 0, TAU); ctx.fill();
+    const barb = (angle, d) => [nose[0] + Math.cos(k.a + side * angle) * w * d, nose[1] + Math.sin(k.a + side * angle) * w * d];
+    brush(ctx, [barb(.9, .1), barb(.7, .4), barb(1.3, .6)], 1.3, INK, .55);
+  }
+}
+
+/* ---------- lotus petals and flowers ---------- */
+function makeFloater(flower) {
+  return {
+    flower, x: rand(W), y: rand(H), a: rand(TAU), spin: rand(-.12, .12),
+    r: flower ? rand(26, 36) : rand(11, 30),
+    vx: rand(-7, 7), vy: rand(-7, 7),
+    color: pick(['#4f7a4a', '#6b9157', '#3f6b50', '#86a262']),
+  };
+}
+function petal(r, width, color, alpha) {
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.bezierCurveTo(r * .2, -r * width, r * .8, -r * width * .8, r, 0);
+  ctx.bezierCurveTo(r * .8, r * width * .9, r * .25, r * width, 0, 0);
+  ctx.fillStyle = color; ctx.globalAlpha = alpha; ctx.fill();
+  ctx.strokeStyle = '#1f2a22'; ctx.lineWidth = 1; ctx.globalAlpha = .4; ctx.stroke();
+  ctx.globalAlpha = 1;
+}
+function drawFloater(f) {
+  ctx.save();
+  ctx.translate(f.x, f.y); ctx.rotate(f.a);
+  if (f.flower) {
+    for (const [count, size, color, off] of [[9, 1, '#d97a9b', 0], [7, .72, '#eca0b8', .35], [5, .46, '#f7c6d3', .1]])
+      for (let i = 0; i < count; i++) {
+        ctx.save(); ctx.rotate(i / count * TAU + off); petal(f.r * size, .32, color, .9); ctx.restore();
+      }
+    ctx.fillStyle = '#cdb94e';
+    ctx.beginPath(); ctx.arc(0, 0, f.r * .13, 0, TAU); ctx.fill();
+  } else {
+    ctx.translate(-f.r, 0);
+    petal(f.r * 2, .36, f.color, .82);
+    brush(ctx, [[3, 0], [f.r * .6, -2], [f.r * 1.1, -1], [f.r * 1.7, 0]], 1.8, '#24402c', .55);
+  }
+  ctx.restore();
+}
+function updateFloater(f, dt) {
+  f.x += f.vx * dt; f.y += f.vy * dt; f.a += f.spin * dt;
+  for (const r of ripples) { // the wavefront gives a small push
+    const dx = f.x - r.x, dy = f.y - r.y, d = Math.hypot(dx, dy) || 1;
+    if (Math.abs(d - r.age * r.speed) < 14) {
+      const push = 22 * (1 - r.age / r.life) * dt;
+      f.vx += dx / d * push; f.vy += dy / d * push;
+    }
+  }
+  if (Math.hypot(f.vx, f.vy) > 9) { f.vx *= 1 - dt * .6; f.vy *= 1 - dt * .6; }
+  const m = 70;
+  if (f.x < -m || f.x > W + m || f.y < -m || f.y > H + m) { // drift back in from an edge
+    const next = makeFloater(Math.random() < .04);
+    const side = Math.floor(rand(4)), sp = rand(3, 8);
+    if (side < 2) Object.assign(next, { x: side ? W + 60 : -60, vx: side ? -sp : sp });
+    else Object.assign(next, { y: side === 3 ? H + 60 : -60, vy: side === 3 ? -sp : sp });
+    Object.assign(f, next);
+  }
+}
+
+/* ---------- ripples and food ---------- */
+function ripple(x, y, scale = 1) {
+  ripples.push({ x, y, age: 0, life: 3.2 * scale, speed: 48, gap: rand(TAU) });
+}
+function drawRipple(r) {
+  for (let i = 0; i < 3; i++) {
+    const radius = (r.age - i * .35) * r.speed;
+    if (radius <= 0) continue;
+    const alpha = .55 * (1 - r.age / r.life) * (1 - i * .25);
+    for (const [color, offset, width] of [['#2d4a52', 0, 2.6], ['#fbf8ee', 2.5, 1.6]])
+      for (let j = 0; j < 2; j++) { // two broken arcs, like a dry brush circle
+        const start = r.gap + i + j * Math.PI;
+        const pts = Array.from({ length: 24 }, (_, n) => {
+          const a = start + n / 23 * 2.7;
+          return [r.x + Math.cos(a) * (radius + offset), r.y + Math.sin(a) * (radius + offset)];
+        });
+        brush(ctx, pts, width, color, Math.max(0, alpha));
+      }
+  }
+}
+function feed(x, y) {
+  for (let i = 0; i < 6; i++)
+    food.push({ x: x + rand(-16, 16), y: y + rand(-16, 16), r: rand(2, 3.6), age: 0 });
+  ripple(x, y, .6);
+  drops++;
+  while (koi.length < koiFor(drops)) addKoi();
+}
+
+/* ---------- input ---------- */
+const presses = new Map();
+cv.addEventListener('pointerdown', e => {
+  if (e.button) return;
+  cv.setPointerCapture(e.pointerId);
+  const p = { x: e.clientX, y: e.clientY, start: performance.now() };
+  p.timer = setTimeout(() => { presses.delete(e.pointerId); feed(p.x, p.y); }, HOLD_MS);
+  presses.set(e.pointerId, p);
+});
+function endPress(e, tapped) {
+  const p = presses.get(e.pointerId);
+  if (!p) return;
+  clearTimeout(p.timer); presses.delete(e.pointerId);
+  if (tapped) ripple(p.x, p.y);
+}
+cv.addEventListener('pointerup', e => endPress(e, true));
+cv.addEventListener('pointercancel', e => endPress(e, false));
+cv.addEventListener('pointermove', e => {
+  const p = presses.get(e.pointerId);
+  if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 14) endPress(e, false);
+});
+cv.addEventListener('contextmenu', e => e.preventDefault());
+cv.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  const x = rand(.2, .8) * W, y = rand(.2, .8) * H;
+  if (e.code === 'Space' || e.code === 'Enter') { e.preventDefault(); ripple(x, y); }
+  if (e.code === 'KeyF') feed(x, y);
+});
+
+/* ---------- loop ---------- */
+function resize() {
+  const oldW = W, oldH = H, dpr = Math.min(2, devicePixelRatio || 1);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * dpr; cv.height = H * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  paintPaper();
+  if (oldW) for (const f of floaters) { f.x *= W / oldW; f.y *= H / oldH; }
+}
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(.05, (now - last) / 1000); last = now;
+  ctx.drawImage(paper, 0, 0, W, H);
+
+  ripples.forEach(r => r.age += dt);
+  ripples = ripples.filter(r => r.age < r.life);
+  food.forEach(f => f.age += dt);
+  food = food.filter(f => f.age < 30);
+
+  for (const f of food) {
+    ctx.globalAlpha = Math.min(1, (30 - f.age) / 4);
+    ctx.fillStyle = '#6b4f2a';
+    ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, TAU); ctx.fill();
+    ctx.globalAlpha = 1;
+  }
+  for (const k of koi) { updateKoi(k, dt); drawKoi(k); }
+  ripples.forEach(drawRipple);
+  for (const f of floaters) updateFloater(f, dt);
+  floaters.forEach(drawFloater);
+  for (const p of presses.values()) { // ink circle closing while you hold
+    const done = Math.min(1, (now - p.start) / HOLD_MS);
+    brush(ctx, Array.from({ length: 30 }, (_, i) => {
+      const a = i / 29 * TAU * done - Math.PI / 2;
+      return [p.x + Math.cos(a) * 26, p.y + Math.sin(a) * 26];
+    }), 4, INK, .5);
+  }
+  requestAnimationFrame(frame);
+}
+
+addEventListener('resize', resize);
+resize();
+floaters = Array.from({ length: Math.round(Math.max(10, Math.min(30, W * H / 42000))) }, (_, i) => makeFloater(i === 0));
+koi = [makeKoi(W / 2, H / 2, rand(TAU))];
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
