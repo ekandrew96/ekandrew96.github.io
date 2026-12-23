@@ -1,0 +1,576 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Flame fractal generator</title>
+<style>
+  :root { color-scheme: dark; font: 13px/1.4 system-ui, sans-serif; }
+  body { margin: 0; background: #111; color: #ddd; display: grid; grid-template-columns: minmax(300px, 380px) 1fr; height: 100vh; }
+  aside { overflow-y: auto; padding: 10px; border-right: 1px solid #333; }
+  main { display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; min-height: 0; padding: 10px; gap: 6px; }
+  canvas { max-width: 100%; max-height: calc(100vh - 50px); background: #000; cursor: grab; touch-action: none; }
+  details { border: 1px solid #333; border-radius: 4px; margin-bottom: 6px; padding: 4px 8px; }
+  summary { cursor: pointer; font-weight: 600; }
+  label { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 3px 0; }
+  input, select, button { font: inherit; background: #222; color: #ddd; border: 1px solid #444; border-radius: 3px; }
+  input[type=number] { width: 80px; }
+  input[type=range] { flex: 1; max-width: 190px; }
+  button { padding: 3px 8px; cursor: pointer; }
+  .row { display: flex; flex-wrap: wrap; gap: 4px; margin: 4px 0; }
+  .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 0 6px; }
+  .grid input[type=number] { width: 62px; }
+  #status { color: #999; }
+  @media (max-width: 700px) { body { grid-template-columns: 1fr; height: auto; } main { order: -1; } }
+</style>
+</head>
+<body>
+<aside>
+  <div class="row">
+    <button id="random">Random flame</button>
+    <button id="mutate">Mutate</button>
+    <select id="preset" aria-label="Preset"></select>
+  </div>
+  <div class="row">
+    <button id="png">Save PNG</button>
+    <button id="save">Save flame</button>
+    <button id="load">Load flame</button>
+    <input id="file" type="file" accept=".json" hidden>
+  </div>
+  <div id="panel"></div>
+</aside>
+<main>
+  <canvas id="view" width="700" height="700" aria-label="Rendered flame. Drag to pan, scroll to zoom."></canvas>
+  <div id="status" role="status"></div>
+</main>
+
+<!-- Core: maths from Draves & Reckase, "The Fractal Flame Algorithm" (2003, rev. 2008). Runs in the worker. -->
+<script id="core">
+const NAMES = ['linear','sinusoidal','spherical','swirl','horseshoe','polar','handkerchief','heart','disc','spiral',
+  'hyperbolic','diamond','ex','julia','bent','waves','fisheye','popcorn','exponential','power','cosine','rings','fan',
+  'blob','pdj','fan2','rings2','eyefish','bubble','cylinder','perspective','noise','julian','juliascope','blur',
+  'gaussian','radialblur','pie','ngon','curl','rectangles','arch','tangent','square','rays','blade','secant',
+  'twintrian','cross'];
+
+// Parameters of the parametric variations, with starting values.
+const PARAMS = {
+  23: { high: 1.2, low: 0.5, waves: 5 }, 24: { a: 1.4, b: -2.3, c: 2.4, d: -2.1 }, 25: { x: 0.6, y: 0.5 },
+  26: { val: 0.6 }, 30: { angle: 1, dist: 2 }, 32: { power: 3, dist: 1 }, 33: { power: 3, dist: 1 },
+  36: { angle: 0.5 }, 37: { slices: 6, rotation: 0.5, thickness: 0.5 },
+  38: { power: 3, sides: 5, corners: 2, circle: 1 }, 39: { c1: 0.5, c2: 0.2 }, 40: { x: 0.4, y: 0.4 }
+};
+
+const EPS = 1e-10, PI = Math.PI, rnd = Math.random;
+const sq = () => rnd() + rnd() + rnd() + rnd() - 2;
+
+// One variation. (x,y) is the affine output, m = [a..f], p = its parameters, w = its weight v_j. Writes into out.
+function variation(j, x, y, m, p, w, out) {
+  const r2 = x * x + y * y + EPS, r = Math.sqrt(r2);
+  const th = Math.atan2(x, y), ph = Math.atan2(y, x);   // paper: theta = arctan(x/y), phi = arctan(y/x)
+  const [, b, c, , e, f] = m;
+  let X = 0, Y = 0, t, t1, t2, k;
+  switch (j) {
+    case 0: X = x; Y = y; break;
+    case 1: X = Math.sin(x); Y = Math.sin(y); break;
+    case 2: X = x / r2; Y = y / r2; break;
+    case 3: X = x * Math.sin(r2) - y * Math.cos(r2); Y = x * Math.cos(r2) + y * Math.sin(r2); break;
+    case 4: X = (x - y) * (x + y) / r; Y = 2 * x * y / r; break;
+    case 5: X = th / PI; Y = r - 1; break;
+    case 6: X = r * Math.sin(th + r); Y = r * Math.cos(th - r); break;
+    case 7: X = r * Math.sin(th * r); Y = -r * Math.cos(th * r); break;
+    case 8: X = th / PI * Math.sin(PI * r); Y = th / PI * Math.cos(PI * r); break;
+    case 9: X = (Math.cos(th) + Math.sin(r)) / r; Y = (Math.sin(th) - Math.cos(r)) / r; break;
+    case 10: X = Math.sin(th) / r; Y = r * Math.cos(th); break;
+    case 11: X = Math.sin(th) * Math.cos(r); Y = Math.cos(th) * Math.sin(r); break;
+    case 12: t1 = Math.sin(th + r) ** 3; t2 = Math.cos(th - r) ** 3; X = r * (t1 + t2); Y = r * (t1 - t2); break;
+    case 13: k = Math.sqrt(r); t = th / 2 + (rnd() < .5 ? 0 : PI); X = k * Math.cos(t); Y = k * Math.sin(t); break;
+    case 14: X = x < 0 ? 2 * x : x; Y = y < 0 ? y / 2 : y; break;
+    case 15: X = x + b * Math.sin(y / (c * c + EPS)); Y = y + e * Math.sin(x / (f * f + EPS)); break;
+    case 16: k = 2 / (r + 1); X = k * y; Y = k * x; break;
+    case 17: X = x + c * Math.sin(Math.tan(3 * y)); Y = y + f * Math.sin(Math.tan(3 * x)); break;
+    case 18: k = Math.exp(x - 1); X = k * Math.cos(PI * y); Y = k * Math.sin(PI * y); break;
+    case 19: k = r ** Math.sin(th); X = k * Math.cos(th); Y = k * Math.sin(th); break;
+    case 20: X = Math.cos(PI * x) * Math.cosh(y); Y = -Math.sin(PI * x) * Math.sinh(y); break;
+    case 21: t1 = c * c + EPS; k = ((r + t1) % (2 * t1)) - t1 + r * (1 - t1); X = k * Math.cos(th); Y = k * Math.sin(th); break;
+    case 22: t = PI * c * c + EPS; t1 = th + ((th + f) % t > t / 2 ? -t / 2 : t / 2); X = r * Math.cos(t1); Y = r * Math.sin(t1); break;
+    case 23: k = r * (p.low + (p.high - p.low) / 2 * (Math.sin(p.waves * th) + 1)); X = k * Math.cos(th); Y = k * Math.sin(th); break;
+    case 24: X = Math.sin(p.a * y) - Math.cos(p.b * x); Y = Math.sin(p.c * x) - Math.cos(p.d * y); break;
+    case 25: {
+      const p1 = PI * p.x * p.x + EPS;
+      // The paper prints trunc(2*theta*p2/p1); this follows its printed formula.
+      t = th + p.y - p1 * Math.trunc(2 * th * p.y / p1);
+      t1 = th + (t > p1 / 2 ? -p1 / 2 : p1 / 2); X = r * Math.sin(t1); Y = r * Math.cos(t1); break;
+    }
+    case 26: { const q = p.val * p.val + EPS; t = r - 2 * q * Math.trunc((r + q) / (2 * q)) + r * (1 - q); X = t * Math.sin(th); Y = t * Math.cos(th); break; }
+    case 27: k = 2 / (r + 1); X = k * x; Y = k * y; break;
+    case 28: k = 4 / (r2 + 4); X = k * x; Y = k * y; break;
+    case 29: X = Math.sin(x); Y = y; break;
+    case 30: k = p.dist / (p.dist - y * Math.sin(p.angle) || EPS); X = k * x; Y = k * y * Math.cos(p.angle); break;
+    case 31: k = rnd(); t = 2 * PI * rnd(); X = k * x * Math.cos(t); Y = k * y * Math.sin(t); break;
+    case 32: case 33: {
+      const n = p.power || EPS;
+      t = ((j === 33 && rnd() < .5 ? -ph : ph) + 2 * PI * Math.trunc(Math.abs(n) * rnd())) / n;
+      k = r ** (p.dist / n); X = k * Math.cos(t); Y = k * Math.sin(t); break;
+    }
+    case 34: k = rnd(); t = 2 * PI * rnd(); X = k * Math.cos(t); Y = k * Math.sin(t); break;
+    case 35: k = sq(); t = 2 * PI * rnd(); X = k * Math.cos(t); Y = k * Math.sin(t); break;
+    case 36: {
+      const a = p.angle * PI / 2; k = w * sq();
+      t = ph + k * Math.sin(a); t1 = k * Math.cos(a) - 1;
+      X = (r * Math.cos(t) + t1 * x) / (w || EPS); Y = (r * Math.sin(t) + t1 * y) / (w || EPS); break;
+    }
+    case 37: t1 = Math.trunc(rnd() * p.slices + .5); t2 = p.rotation + 2 * PI / (p.slices || EPS) * (t1 + rnd() * p.thickness); k = rnd(); X = k * Math.cos(t2); Y = k * Math.sin(t2); break;
+    case 38: {
+      const s = 2 * PI / (p.sides || EPS);
+      t = ph - s * Math.floor(ph / s);
+      if (t > s / 2) t -= s;   // the paper swaps these two cases (misprint); this is the working form
+      k = (p.corners * (1 / Math.cos(t) - 1) + p.circle) / r ** p.power; X = k * x; Y = k * y; break;
+    }
+    case 39: t1 = 1 + p.c1 * x + p.c2 * (x * x - y * y); t2 = p.c1 * y + 2 * p.c2 * x * y; k = 1 / (t1 * t1 + t2 * t2 + EPS); X = k * (x * t1 + y * t2); Y = k * (y * t1 - x * t2); break;
+    case 40: X = p.x ? (2 * Math.floor(x / p.x) + 1) * p.x - x : x; Y = p.y ? (2 * Math.floor(y / p.y) + 1) * p.y - y : y; break;
+    case 41: t = rnd() * PI * w; X = Math.sin(t); Y = Math.sin(t) ** 2 / Math.cos(t); break;
+    case 42: X = Math.sin(x) / Math.cos(y); Y = Math.tan(y); break;
+    case 43: X = rnd() - .5; Y = rnd() - .5; break;
+    case 44: k = w * Math.tan(rnd() * PI * w) / r2; X = k * Math.cos(x); Y = k * Math.sin(y); break;
+    case 45: t = rnd() * r * w; X = x * (Math.cos(t) + Math.sin(t)); Y = x * (Math.cos(t) - Math.sin(t)); break;
+    case 46: X = x; Y = 1 / (w * Math.cos(w * r) || EPS); break;
+    case 47: t1 = rnd() * r * w; t = Math.log10(Math.sin(t1) ** 2 + EPS) + Math.cos(t1); X = x * t; Y = x * (t - PI * Math.sin(t1)); break;
+    case 48: k = 1 / (Math.abs(x * x - y * y) + EPS); X = k * x; Y = k * y; break;
+  }
+  out[0] = X; out[1] = Y;
+}
+
+// Flatten a flame into what the loop needs, adding the symmetry functions of section 7.
+function compile(flame) {
+  const prep = t => ({
+    m: t.affine, post: t.post, color: t.color, weight: Math.max(0, t.weight), sym: false,
+    vars: Object.entries(t.vars).filter(([, v]) => v.w).map(([j, v]) => ({ j: +j, w: v.w, p: v.p || PARAMS[j] }))
+  });
+  const fns = flame.transforms.map(prep);
+  const total = fns.reduce((s, t) => s + t.weight, 0);
+  const n = Math.abs(flame.symmetry) || 1;
+  const symFn = (m) => ({ m, post: [1, 0, 0, 0, 1, 0], color: 0, weight: total, sym: true, vars: [{ j: 0, w: 1 }] });
+  for (let k = 1; k < n; k++) {
+    const a = 2 * PI * k / n;
+    fns.push(symFn([Math.cos(a), -Math.sin(a), 0, Math.sin(a), Math.cos(a), 0]));
+  }
+  if (flame.symmetry < 0) { const s = symFn([-1, 0, 0, 0, 1, 0]); s.weight = total * n; fns.push(s); }
+  let acc = 0;
+  for (const t of fns) t.cum = (acc += t.weight);
+  return { fns, total: acc, final: flame.final ? prep(flame.final) : null };
+}
+
+const tmp = [0, 0];
+// F_i(x,y) = P_i( sum_j v_ij V_j(a x + b y + c, d x + e y + f) )
+function apply(t, x, y, out) {
+  const m = t.m, ax = m[0] * x + m[1] * y + m[2], ay = m[3] * x + m[4] * y + m[5];
+  let sx = 0, sy = 0;
+  for (const v of t.vars) { variation(v.j, ax, ay, m, v.p, v.w, tmp); sx += v.w * tmp[0]; sy += v.w * tmp[1]; }
+  const q = t.post;
+  out[0] = q[0] * sx + q[1] * sy + q[2]; out[1] = q[3] * sx + q[4] * sy + q[5];
+}
+
+// The chaos game, with the colour coordinate of section 5. state survives between calls.
+function newState() { return { x: rnd() * 2 - 1, y: rnd() * 2 - 1, c: rnd(), skip: 20 }; }
+function iterate(sys, state, count, plot) {
+  const { fns, total, final } = sys, pt = [0, 0], fp = [0, 0];
+  if (!(total > 0)) return;
+  let { x, y, c, skip } = state;
+  for (let n = 0; n < count; n++) {
+    const pick = rnd() * total;
+    let i = 0; while (fns[i].cum <= pick) i++;
+    const t = fns[i];
+    apply(t, x, y, pt); x = pt[0]; y = pt[1];
+    if (!(Math.abs(x) < 1e10 && Math.abs(y) < 1e10)) { x = rnd() * 2 - 1; y = rnd() * 2 - 1; skip = 20; continue; }
+    if (!t.sym) c = (c + t.color) / 2;   // symmetry functions leave colour alone
+    if (skip) { skip--; continue; }
+    if (final) { apply(final, x, y, fp); plot(fp[0], fp[1], (c + final.color) / 2); }
+    else plot(x, y, c);
+  }
+  Object.assign(state, { x, y, c, skip });
+}
+
+// Histogram with four channels per bucket (r, g, b, alpha).
+function plotter(hist, W, H, cam, size, palette, intensity) {
+  const scale = cam.zoom * size / 2, cos = Math.cos(cam.rotate), sin = Math.sin(cam.rotate);
+  return (x, y, c) => {
+    const dx = x - cam.x, dy = y - cam.y;
+    const px = Math.floor((dx * cos - dy * sin) * scale + W / 2), py = Math.floor((dx * sin + dy * cos) * scale + H / 2);
+    if (!(px >= 0 && px < W && py >= 0 && py < H)) return;
+    const o = 4 * (py * W + px), k = 3 * Math.min(255, Math.max(0, c * 256 | 0));
+    hist[o] += palette[k] * intensity; hist[o + 1] += palette[k + 1] * intensity; hist[o + 2] += palette[k + 2] * intensity;
+    hist[o + 3] += 1;
+  };
+}
+
+// Log-density (section 4) then density estimation (section 8). Adds `share` of the result into out.
+function logDensity(hist, W, H, look, ss, out, share) {
+  const n = W * H;
+  let sum = 0, max = 0;
+  for (let i = 0; i < n; i++) { const a = hist[4 * i + 3]; sum += a; if (a > max) max = a; }
+  if (!sum) return;
+  // Densities are taken relative to the mean, so brightness does not drift as samples accumulate.
+  const mean = sum / n, lmax = Math.log1p(max / mean);
+  for (let py = 0; py < H; py++) for (let px = 0; px < W; px++) {
+    const o = 4 * (py * W + px), a = hist[o + 3];
+    if (!a) continue;
+    let value, scale;   // scale turns a channel sum into a display value
+    if (look.mode === 'binary') { value = 1; }
+    else if (look.mode === 'linear') { value = a / max; }
+    else { value = Math.log1p(a / mean) / lmax; }
+    value = value * look.brightness * share;
+    scale = value / a;
+    const gray = look.mode !== 'color';
+    const R = gray ? value : hist[o] * scale, G = gray ? value : hist[o + 1] * scale, B = gray ? value : hist[o + 2] * scale;
+    // kernel width inversely proportional to density (curve = 1 is exactly inverse), scaled by supersampling
+    const rad = Math.min(Math.round(look.deRadius * ss / a ** look.deCurve), 9 * ss);
+    if (rad < 1) { out[o] += R; out[o + 1] += G; out[o + 2] += B; out[o + 3] += value; continue; }
+    let norm = 0;
+    const r1 = (rad + 1) ** 2;
+    for (let j = -rad; j <= rad; j++) for (let i = -rad; i <= rad; i++) norm += Math.max(0, 1 - (i * i + j * j) / r1);
+    for (let j = -rad; j <= rad; j++) {
+      const yy = py + j; if (yy < 0 || yy >= H) continue;
+      for (let i = -rad; i <= rad; i++) {
+        const xx = px + i; if (xx < 0 || xx >= W) continue;
+        const k = Math.max(0, 1 - (i * i + j * j) / r1) / norm; if (!k) continue;
+        const q = 4 * (yy * W + xx);
+        out[q] += R * k; out[q + 1] += G * k; out[q + 2] += B * k; out[q + 3] += value * k;
+      }
+    }
+  }
+}
+
+// Supersample filter, then gamma with vibrancy (section 6) at full precision, then quantise.
+function develop(buf, size, ss, look) {
+  const img = new Uint8ClampedArray(size * size * 4), W = size * ss, ig = 1 / look.gamma, v = look.vibrancy, n = ss * ss;
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    let r = 0, g = 0, b = 0, a = 0;
+    for (let j = 0; j < ss; j++) for (let i = 0; i < ss; i++) {
+      const o = 4 * ((y * ss + j) * W + x * ss + i);
+      r += buf[o]; g += buf[o + 1]; b += buf[o + 2]; a += buf[o + 3];
+    }
+    r /= n; g /= n; b /= n; a = Math.min(1, a / n);
+    const o = 4 * (y * size + x), ag = a > 0 ? a ** ig : 0, boost = a > 0 ? ag / a : 0;
+    const mix = ch => v * ch * boost + (1 - v) * Math.min(1, ch) ** ig;
+    r = mix(r); g = mix(g); b = mix(b);
+    if (look.transparent) { const k = ag ? 255 / ag : 0; img[o] = r * k; img[o + 1] = g * k; img[o + 2] = b * k; img[o + 3] = ag * 255; }
+    else { img[o] = r * 255; img[o + 1] = g * 255; img[o + 2] = b * 255; img[o + 3] = 255; }
+  }
+  return img;
+}
+
+// Motion at time offset dt: spin the linear part of every transform, as flame animations do.
+function spin(flame, dt) {
+  const cos = Math.cos(dt), sin = Math.sin(dt);
+  return { ...flame, transforms: flame.transforms.map(t => {
+    const [a, b, c, d, e, f] = t.affine;
+    return { ...t, affine: [a * cos + b * sin, b * cos - a * sin, c, d * cos + e * sin, e * cos - d * sin, f] };
+  }) };
+}
+</script>
+
+<script id="worker">
+let job = null;
+onmessage = ({ data }) => {
+  if (data.type === 'look') { if (job) { job.look = data.look; job.dirty = true; if (job.done) emit(job); } return; }
+  const j = job = { ...data, done: false, dirty: false, samples: 0, frames: 0, slice: 0, last: 0 };
+  const { size, ss, motion } = j;
+  j.W = size * ss;
+  j.hist = new Float64Array(j.W * j.W * 4);
+  j.steps = motion.blur ? motion.steps : 1;
+  // newest step last; earlier steps are dimmed when the blur is directional
+  j.times = Array.from({ length: j.steps }, (_, k) => {
+    const u = j.steps > 1 ? k / (j.steps - 1) : .5;
+    return { sys: compile(spin(j.flame, motion.blur * (u - .5))), state: newState(), gain: ((k + 1) / j.steps) ** motion.direction };
+  });
+  j.target = j.quality * size * size;
+  j.twoBuffer = motion.twoBuffer && j.steps > 1;
+  if (j.twoBuffer) j.acc = new Float32Array(j.W * j.W * 4);
+  run(j);
+};
+function emit(j) {
+  let buf;
+  if (j.twoBuffer) buf = j.acc;   // already log-scaled per time step
+  else { buf = new Float32Array(j.W * j.W * 4); logDensity(j.hist, j.W, j.W, j.look, j.ss, buf, 1); }
+  const shown = j.twoBuffer && !j.done && j.frames ? buf.map(v => v * j.steps / j.frames) : buf;
+  const img = develop(shown, j.size, j.ss, j.look);
+  postMessage({ img, size: j.size, quality: j.samples / (j.size * j.size), done: j.done }, [img.buffer]);
+  j.last = performance.now(); j.dirty = false;
+}
+function run(j) {
+  if (j !== job) return;
+  const perStep = Math.ceil(j.target / j.steps);
+  const t = j.times[j.slice % j.steps];
+  const plot = plotter(j.hist, j.W, j.W, j.cam, j.W, j.palette, t.gain);
+  let chunk = Math.min(100000, perStep);
+  if (j.twoBuffer) chunk = Math.min(chunk, perStep - (j.inStep || 0));
+  iterate(t.sys, t.state, chunk, plot);
+  j.samples += chunk;
+  if (j.twoBuffer) {
+    j.inStep = (j.inStep || 0) + chunk;
+    if (j.inStep >= perStep) {
+      logDensity(j.hist, j.W, j.W, j.look, j.ss, j.acc, 1 / j.steps);
+      j.hist.fill(0); j.inStep = 0; j.slice++; j.frames++;
+      j.done = j.frames === j.steps;
+      emit(j);
+    }
+  } else {
+    j.slice++;
+    j.done = j.samples >= j.target && j.slice >= j.steps;
+    if (j.done || performance.now() - j.last > Math.max(300, j.samples / 1e4)) emit(j);
+  }
+  if (!j.done) setTimeout(run, 0, j);
+}
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
+const clone = o => JSON.parse(JSON.stringify(o));
+
+const PALETTES = {
+  'My 2015 Java colours': ['#ff0000', '#32cd32', '#ffff00', '#0000ff', '#ffa500'],
+  Fire: ['#200000', '#a01000', '#ff6000', '#ffd040', '#ffffe0'],
+  Ocean: ['#001030', '#0050a0', '#00bfff', '#7fffd4', '#e0ffff'],
+  Orchid: ['#300040', '#800080', '#9932cc', '#dda0dd', '#fff0ff'],
+  Sheep: ['#ff2a6d', '#05d9e8', '#d1f7ff', '#7700a6', '#f9c80e', '#ff2a6d']
+};
+function palette(name) {
+  const stops = PALETTES[name].map(h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16) / 255));
+  const out = new Float32Array(768);
+  for (let i = 0; i < 256; i++) {
+    const u = i / 255 * (stops.length - 1), k = Math.min(stops.length - 2, u | 0), f = u - k;
+    for (let c = 0; c < 3; c++) out[3 * i + c] = stops[k][c] * (1 - f) + stops[k + 1][c] * f;
+  }
+  return out;
+}
+
+const ID = [1, 0, 0, 0, 1, 0];
+const V = (j, w) => ({ w, p: PARAMS[j] ? { ...PARAMS[j] } : undefined });
+const T = (affine, color, vars, weight = 1) => ({ weight, color, affine, post: [...ID], vars: Object.fromEntries(vars.map(([n, w]) => { const j = NAMES.indexOf(n); return [j, V(j, w)]; })) });
+const F = (transforms, extra = {}) => ({ transforms, final: null, symmetry: 1, palette: 'Fire', camera: { x: 0, y: 0, zoom: .5, rotate: 0 }, ...extra });
+
+const PRESETS = {
+  'Sierpinski gasket (§2)': () => F([
+    T([.5, 0, 0, 0, .5, 0], 0, [['linear', 1]]), T([.5, 0, .5, 0, .5, 0], .5, [['linear', 1]]), T([.5, 0, 0, 0, .5, .5], 1, [['linear', 1]])
+  ], { camera: { x: .5, y: .5, zoom: 1.8, rotate: 0 } }),
+  'Swirl, horseshoe, handkerchief': () => F([
+    T([.8, -.3, .4, .3, .8, -.2], 0, [['swirl', 1]]), T([.6, .5, -.5, -.5, .6, .3], .5, [['horseshoe', 1]]), T([.5, -.6, .1, .6, .5, .6], 1, [['handkerchief', 1]])
+  ], { palette: 'Ocean' }),
+  'Julia bloom': () => F([
+    T([.9, -.4, .2, .4, .9, 0], .1, [['julian', 1]]), T([.4, 0, 1, 0, .4, 0], .9, [['spherical', .3], ['linear', .7]], .4)
+  ], { symmetry: 3, palette: 'Sheep' }),
+  'Snowflake': () => F([
+    T([.6, -.2, .4, .2, .6, .1], .2, [['sinusoidal', .5], ['linear', .5]]), T([.35, .3, -.2, -.3, .35, .5], .8, [['bubble', 1]])
+  ], { symmetry: -6, palette: 'Ocean', camera: { x: 0, y: 0, zoom: .6, rotate: 0 } })
+};
+
+const uni = (a, b) => a + Math.random() * (b - a), round = v => Math.round(v * 1000) / 1000;
+const choice = a => a[Math.random() * a.length | 0];
+function randomVar() {
+  const j = Math.random() * NAMES.length | 0;
+  return [j, V(j, round(uni(.3, 1)))];
+}
+function randomFlame() {
+  const transforms = Array.from({ length: 2 + (Math.random() * 3 | 0) }, () => ({
+    weight: round(uni(.2, 1)), color: round(Math.random()), affine: Array.from({ length: 6 }, () => round(uni(-1, 1))), post: [...ID],
+    vars: Object.fromEntries(Math.random() < .5 ? [randomVar()] : [randomVar(), randomVar()])
+  }));
+  return F(transforms, { symmetry: choice([1, 1, 1, 1, 2, 3, -1, -3, 5]), palette: choice(Object.keys(PALETTES)) });
+}
+
+let flame = PRESETS['Swirl, horseshoe, handkerchief']();
+const look = { mode: 'color', brightness: 1.1, gamma: 2.2, vibrancy: 1, deRadius: 3, deCurve: .4, transparent: false };
+const render = { size: 700, ss: 1, quality: 50 };
+const motion = { blur: 0, steps: 8, direction: 0, twoBuffer: false };
+let stored = null, mix = 0, morphA = null;
+
+/* ---------- rendering ---------- */
+const workerUrl = URL.createObjectURL(new Blob([$('core').textContent, $('worker').textContent], { type: 'text/javascript' }));
+let worker, timer;
+function start() {
+  clearTimeout(timer);
+  $('status').textContent = 'Rendering…';
+  timer = setTimeout(() => {
+    worker?.terminate();
+    worker = new Worker(workerUrl);
+    worker.onmessage = ({ data }) => {
+      const cv = $('view');
+      if (cv.width !== data.size) cv.width = cv.height = data.size;
+      cv.getContext('2d').putImageData(new ImageData(data.img, data.size, data.size), 0, 0);
+      $('status').textContent = `${data.done ? 'Done' : 'Rendering'}: ${data.quality.toFixed(1)} samples per pixel`;
+    };
+    worker.onerror = e => $('status').textContent = 'Render failed: ' + e.message + ' (try a smaller size or less supersampling)';
+    worker.postMessage({ type: 'render', flame, look, ...render, motion, cam: flame.camera, palette: palette(flame.palette) });
+  }, 120);
+}
+// two-buffer blur bakes the display settings into each time step, so it has to render again
+const relook = () => motion.blur && motion.twoBuffer ? start() : worker?.postMessage({ type: 'look', look });
+
+/* ---------- controls ---------- */
+function num(label, obj, key, { min, max, step = .01, slider = false, on = start } = {}) {
+  const inputs = [];
+  const set = e => {
+    let v = parseFloat(e.target.value);
+    if (!Number.isFinite(v)) return;
+    if (min !== undefined) v = Math.max(min, v);
+    if (max !== undefined) v = Math.min(max, v);
+    obj[key] = v; for (const i of inputs) if (i !== e.target) i.value = v; on();
+  };
+  if (slider) inputs.push(el('input', { type: 'range', min, max, step, value: obj[key], oninput: set, ariaLabel: label }));
+  inputs.push(el('input', { type: 'number', min: min ?? '', max: max ?? '', step, value: obj[key], onchange: set, ariaLabel: label }));
+  return el('label', {}, label, ...inputs);
+}
+function pick(label, options, value, on) {
+  const s = el('select', { onchange: () => on(s.value) }, ...options.map(([v, t]) => el('option', { value: v, textContent: t })));
+  s.value = value;
+  return el('label', {}, label, s);
+}
+function check(label, obj, key, on) {
+  const c = el('input', { type: 'checkbox', checked: obj[key], onchange: () => { obj[key] = c.checked; on(); } });
+  return el('label', {}, label, c);
+}
+const button = (textContent, onclick) => el('button', { textContent, onclick });
+const open = new Set(['Display', 'Render']);
+function section(title, ...kids) {
+  const d = el('details', { open: open.has(title) }, el('summary', { textContent: title }), ...kids);
+  d.ontoggle = () => d.open ? open.add(title) : open.delete(title);
+  return d;
+}
+const coeffs = (names, arr) => el('div', { className: 'grid' }, ...names.map((n, i) => num(n, arr, i)));
+
+function transformUI(t, title, remove, isFinal) {
+  const add = el('select', { ariaLabel: title + ': add variation', onchange: () => { t.vars[add.value] = V(+add.value, .5); build(); start(); } },
+    el('option', { value: '', textContent: 'Add variation…' }),
+    ...NAMES.map((n, j) => el('option', { value: j, textContent: `${j} ${n}`, disabled: j in t.vars })));
+  return section(title,
+    ...(isFinal ? [] : [num('weight', t, 'weight', { min: 0, max: 10, slider: false })]),
+    num('colour', t, 'color', { min: 0, max: 1, slider: true }),
+    'Affine', coeffs([...'abcdef'], t.affine),
+    'Post transform', coeffs([...'αβγδεζ'], t.post),
+    'Variations',
+    ...Object.entries(t.vars).flatMap(([j, v]) => [
+      el('div', { className: 'row' }, num(NAMES[j], v, 'w', { min: -2, max: 2, slider: true }), button('✕', () => { delete t.vars[j]; build(); start(); })),
+      ...(v.p ? [el('div', { className: 'grid' }, ...Object.keys(v.p).map(k => num(k, v.p, k, { step: .1 })))] : [])
+    ]),
+    add,
+    el('div', { className: 'row' }, button('Remove ' + (isFinal ? 'final transform' : 'transform'), remove)));
+}
+
+function mixFlames(a, b, u) {
+  const lerp = (x, y) => x + (y - x) * u;
+  const n = Math.max(a.transforms.length, b.transforms.length);
+  const pad = (f, other) => Array.from({ length: n }, (_, i) => f.transforms[i] || { ...other.transforms[i], weight: 0 });
+  const A = pad(a, b), B = pad(b, a);
+  const tr = (s, t) => {
+    const vars = {};
+    for (const j of new Set([...Object.keys(s.vars), ...Object.keys(t.vars)])) {
+      const p = s.vars[j]?.p || t.vars[j]?.p;
+      vars[j] = { w: lerp(s.vars[j]?.w || 0, t.vars[j]?.w || 0), p: p && Object.fromEntries(Object.keys(p).map(k => [k, lerp((s.vars[j]?.p || p)[k], (t.vars[j]?.p || p)[k])])) };
+    }
+    return { weight: lerp(s.weight, t.weight), color: lerp(s.color, t.color), affine: s.affine.map((v, i) => lerp(v, t.affine[i])), post: s.post.map((v, i) => lerp(v, t.post[i])), vars };
+  };
+  // symmetry, palette and the final transform cannot blend smoothly, so they switch half way
+  const side = u < .5 ? a : b;
+  const cam = Object.fromEntries(Object.keys(a.camera).map(k => [k, lerp(a.camera[k], b.camera[k])]));
+  return clone({ transforms: A.map((s, i) => tr(s, B[i])), final: side.final, symmetry: side.symmetry, palette: side.palette, camera: cam });
+}
+
+function build() {
+  const redo = () => { build(); start(); };
+  const morph = { u: mix };
+  $('panel').replaceChildren(
+    section('Display',
+      pick('Stage (Fig. 3)', [['binary', 'binary membership'], ['linear', 'linear density'], ['log', 'log density'], ['color', 'log density + colour']], look.mode, v => { look.mode = v; relook(); }),
+      pick('Palette', Object.keys(PALETTES).map(k => [k, k]), flame.palette, v => { flame.palette = v; start(); }),
+      num('brightness', look, 'brightness', { min: .1, max: 4, slider: true, on: relook }),
+      num('gamma', look, 'gamma', { min: 1, max: 5, step: .1, slider: true, on: relook }),
+      num('vibrancy', look, 'vibrancy', { min: 0, max: 1, slider: true, on: relook }),
+      num('density est. radius', look, 'deRadius', { min: 0, max: 9, step: .5, slider: true, on: relook }),
+      num('density est. curve', look, 'deCurve', { min: .1, max: 1, slider: true, on: relook }),
+      check('transparent background', look, 'transparent', relook)),
+    section('Render',
+      num('size (pixels)', render, 'size', { min: 100, max: 2000, step: 100 }),
+      pick('supersampling', [[1, '1×1'], [2, '2×2'], [3, '3×3']], render.ss, v => { render.ss = +v; start(); }),
+      num('quality (samples/pixel)', render, 'quality', { min: 1, max: 5000, step: 10 })),
+    section('Camera',
+      num('zoom', flame.camera, 'zoom', { min: .01, max: 100, step: .05 }),
+      num('centre x', flame.camera, 'x', { step: .05 }),
+      num('centre y', flame.camera, 'y', { step: .05 }),
+      num('rotate (radians)', flame.camera, 'rotate', { step: .05 })),
+    section('Symmetry',
+      num('order (negative = mirrored)', flame, 'symmetry', { min: -12, max: 12, step: 1, on: () => { flame.symmetry = Math.trunc(flame.symmetry) || 1; start(); } })),
+    section('Motion blur',
+      num('spin during exposure (rad)', motion, 'blur', { min: 0, max: 1.5, slider: true }),
+      num('time steps', motion, 'steps', { min: 2, max: 32, step: 1 }),
+      num('directional strength', motion, 'direction', { min: 0, max: 4, step: .1, slider: true }),
+      check('two-buffer (exact, slower)', motion, 'twoBuffer', start)),
+    section('Morph',
+      el('div', { className: 'row' }, button('Store this as B', () => { stored = clone(flame); morphA = null; mix = 0; build(); })),
+      stored ? num('this → B', morph, 'u', { min: 0, max: 1, slider: true, on: () => { morphA ||= clone(flame); mix = morph.u; flame = mixFlames(morphA, stored, mix); start(); } })
+             : 'Store a flame, then pick another and slide between them.'),
+    ...flame.transforms.map((t, i) => transformUI(t, `Transform ${i + 1}`, () => { if (flame.transforms.length > 1) { flame.transforms.splice(i, 1); redo(); } })),
+    el('div', { className: 'row' },
+      button('Add transform', () => { flame.transforms.push(T([.5, 0, 0, 0, .5, 0], Math.random(), [['linear', 1]])); redo(); }),
+      ...(flame.final ? [] : [button('Add final transform', () => { flame.final = T([...ID], .5, [['linear', 1]]); open.add('Final transform'); redo(); })])),
+    ...(flame.final ? [transformUI(flame.final, 'Final transform', () => { flame.final = null; redo(); }, true)] : []),
+    section('About', el('p', { textContent: 'Based on Scott Draves and Erik Reckase, “The Fractal Flame Algorithm”, 2003, revised 2008. Poirier’s “Recursive Pictures” (1987) led to Draves’ first flames (1991) and later the Electric Sheep screen saver.' }))
+  );
+}
+
+function setFlame(f) { flame = f; morphA = null; mix = 0; build(); start(); }
+
+// Loaded files are untrusted: rebuild the flame from checked numbers only.
+function checkFlame(f) {
+  const n = v => { if (typeof v !== 'number' || !Number.isFinite(v)) throw Error('bad number'); return v; };
+  const six = a => { if (!Array.isArray(a) || a.length !== 6) throw Error('bad matrix'); return a.map(n); };
+  const tr = t => ({
+    weight: n(t.weight), color: n(t.color), affine: six(t.affine), post: six(t.post),
+    vars: Object.fromEntries(Object.entries(t.vars).map(([j, v]) => {
+      if (!NAMES[j]) throw Error('unknown variation');
+      return [j, { w: n(v.w), p: PARAMS[j] && Object.fromEntries(Object.keys(PARAMS[j]).map(k => [k, n(v.p[k])])) }];
+    }))
+  });
+  if (!f.transforms.length || f.transforms.length > 64) throw Error('need 1 to 64 transforms');
+  if (!Object.hasOwn(PALETTES, f.palette)) throw Error('unknown palette');
+  return { transforms: f.transforms.map(tr), final: f.final ? tr(f.final) : null,
+    symmetry: Math.max(-12, Math.min(12, Math.trunc(n(f.symmetry)) || 1)), palette: f.palette,
+    camera: { x: n(f.camera.x), y: n(f.camera.y), zoom: n(f.camera.zoom), rotate: n(f.camera.rotate) } };
+}
+
+const download = (name, href) => el('a', { download: name, href }).click();
+$('preset').append(el('option', { value: '', textContent: 'Presets…' }), ...Object.keys(PRESETS).map(k => el('option', { textContent: k })));
+$('preset').onchange = e => { if (e.target.value) setFlame(PRESETS[e.target.value]()); e.target.value = ''; };
+$('random').onclick = () => setFlame(randomFlame());
+$('mutate').onclick = () => {
+  const f = clone(flame), nudge = v => round(v + uni(-.15, .15));
+  for (const t of f.transforms) t.affine = t.affine.map(nudge);
+  if (Math.random() < .3) { const [j, v] = randomVar(); choice(f.transforms).vars[j] = v; }
+  setFlame(f);
+};
+$('png').onclick = () => download('flame.png', $('view').toDataURL('image/png'));
+$('save').onclick = () => download('flame.json', 'data:application/json,' + encodeURIComponent(JSON.stringify(flame, null, 1)));
+$('load').onclick = () => $('file').click();
+$('file').onchange = async e => {
+  try { setFlame(checkFlame(JSON.parse(await e.target.files[0].text()))); }
+  catch (err) { $('status').textContent = 'Could not load that file: ' + err.message; }
+  e.target.value = '';
+};
+
+// drag to pan, wheel to zoom
+let drag = null;
+$('view').onpointerdown = e => { drag = [e.clientX, e.clientY]; e.target.setPointerCapture(e.pointerId); };
+$('view').onpointerup = e => {
+  if (!drag) return;
+  const cam = flame.camera, k = 2 / (cam.zoom * e.target.getBoundingClientRect().width);
+  const dx = (e.clientX - drag[0]) * k, dy = (e.clientY - drag[1]) * k, c = Math.cos(cam.rotate), s = Math.sin(cam.rotate);
+  drag = null;
+  if (!dx && !dy) return;
+  cam.x -= dx * c + dy * s; cam.y -= dy * c - dx * s; build(); start();
+};
+$('view').addEventListener('wheel', e => { e.preventDefault(); flame.camera.zoom *= e.deltaY < 0 ? 1.1 : 1 / 1.1; build(); start(); }, { passive: false });
+
+build(); start();
+</script>
+</body>
+</html>
